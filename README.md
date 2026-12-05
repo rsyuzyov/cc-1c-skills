@@ -112,6 +112,8 @@ python tools/cc-1c-skills/scripts/switch.py
 
 Некоторые платформы (Augment, Cline, VS Code/Copilot) также сканируют `.claude/skills/` как fallback — для них достаточно `main`.
 
+Для OpenCode есть ещё плагин с хуками набора (защита объектов на поддержке и подсказки навыков): `python scripts/switch.py opencode --project-dir <проект> --hooks`. Подробности — в [hooks/README.md](hooks/README.md#opencode-плагин).
+
 <a id="альтернативный-способ--собрать-локально-через-switchpy"></a>
 #### Альтернативный способ — собрать локально через `switch.py`
 

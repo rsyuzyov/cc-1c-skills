@@ -12,6 +12,7 @@ Roo Code, Augment и др.) с перезаписью путей, и/или пе
   python scripts/switch.py cursor --runtime python               # скопировать + Python
   python scripts/switch.py claude-code --project-dir /my/proj    # установить в проект
   python scripts/switch.py claude-code --project-dir /my/proj --link  # ссылки вместо копий
+  python scripts/switch.py opencode --project-dir /my/proj --hooks  # навыки + плагин хуков
   python scripts/switch.py --undo cursor                         # удалить навыки набора
   python scripts/switch.py --runtime python                      # сменить runtime in-place
 """
@@ -72,6 +73,18 @@ GITIGNORE_RECOMMENDATIONS = [
     '*.epf',
     '*.erf',
     '*.log',
+]
+
+# Плагин хуков для OpenCode (support-guard, skill-suggester). В репозитории набора его
+# исходники лежат в hooks/opencode/, при установке складываются в .opencode/plugins/<имя>
+# вместе с самими хуками — плагин самодостаточен. Ставится только с --hooks: как и хуки
+# Claude Code, это опция, а не часть установки навыков.
+OPENCODE_PLUGIN_NAME = 'cc-1c-skills-hooks'
+OPENCODE_PLUGIN_PREFIX = '.opencode/plugins/' + OPENCODE_PLUGIN_NAME
+OPENCODE_PLUGIN_SOURCE = os.path.join('hooks', 'opencode')
+OPENCODE_PLUGIN_HOOKS = [
+    'support-guard.mjs', 'skill-suggester.mjs',
+    'common/support-state.mjs', 'common/project.mjs', 'common/object-class.mjs',
 ]
 
 # ---------------------------------------------------------------------------
@@ -290,7 +303,7 @@ def save_manifest(target_dir, data):
         f.write('\n')
 
 
-def write_manifest(target_dir, platform, runtime, mode, skills):
+def write_manifest(target_dir, platform, runtime, mode, skills, extra=None):
     data = {'source': SOURCE_URL}
     commit = source_commit()
     if commit:
@@ -300,6 +313,7 @@ def write_manifest(target_dir, platform, runtime, mode, skills):
         data['runtime'] = runtime
     data['mode'] = mode
     data['skills'] = sorted(skills)
+    data.update(extra or {})
     save_manifest(target_dir, data)
 
 
@@ -540,9 +554,66 @@ def print_runtime_messages(info, warnings):
 
 
 # ---------------------------------------------------------------------------
+# OpenCode hooks plugin
+# ---------------------------------------------------------------------------
+def opencode_plugin_dir(project_dir):
+    """Plugin directory in the target project."""
+    return os.path.join(project_dir, *OPENCODE_PLUGIN_PREFIX.split('/'))
+
+
+def plugin_is_installed(manifest):
+    """True if the manifest says the hooks plugin was installed by this set."""
+    return bool(manifest) and manifest.get('hooks') is True
+
+
+def install_opencode_plugin(project_dir, warn_foreign=False):
+    """Copy the hooks plugin into .opencode/plugins/ of the target project.
+
+    False when the plugin sources are missing (switch.py copied without hooks/).
+    Only this plugin's directory is written; other plugins stay as they are.
+    """
+    root = repo_root()
+    src_dir = os.path.join(root, OPENCODE_PLUGIN_SOURCE)
+    if not os.path.isdir(src_dir):
+        return False
+    dst_dir = opencode_plugin_dir(project_dir)
+    if is_junction(dst_dir):
+        remove_junction(dst_dir)  # иначе запись ушла бы в чужой каталог
+    elif os.path.lexists(dst_dir) and not os.path.isdir(dst_dir):
+        os.unlink(dst_dir)  # файл на месте каталога плагина
+    elif warn_foreign and os.path.isdir(dst_dir):
+        print(f"Предупреждение: {OPENCODE_PLUGIN_PREFIX} не из прошлой установки — "
+              f"перезаписан файлами плагина.", file=sys.stderr)
+    shutil.copytree(src_dir, dst_dir, dirs_exist_ok=True)
+    for name in OPENCODE_PLUGIN_HOOKS:
+        relative = name.split('/')
+        dst_path = os.path.join(dst_dir, 'hooks', *relative)
+        os.makedirs(os.path.dirname(dst_path), exist_ok=True)
+        shutil.copy2(os.path.join(root, 'hooks', *relative), dst_path)
+    return True
+
+
+def remove_opencode_plugin(project_dir):
+    """Remove the hooks plugin directory; False if there is none."""
+    plugin_dir = opencode_plugin_dir(project_dir)
+    if is_junction(plugin_dir):
+        remove_junction(plugin_dir)
+    elif os.path.isdir(plugin_dir):
+        shutil.rmtree(plugin_dir)
+    elif os.path.lexists(plugin_dir):
+        os.unlink(plugin_dir)
+    else:
+        return False
+    plugins_dir = os.path.dirname(plugin_dir)
+    if os.path.isdir(plugins_dir) and not os.listdir(plugins_dir):
+        os.rmdir(plugins_dir)
+    return True
+
+
+# ---------------------------------------------------------------------------
 # Commands
 # ---------------------------------------------------------------------------
-def cmd_install(platform, runtime, project_dir):
+def cmd_install(platform, runtime, project_dir, with_hooks=False):
     """Copy skills to target platform directory with path rewriting."""
     src_dir = source_skills_dir()
     target_prefix = PLATFORMS[platform]
@@ -552,6 +623,11 @@ def cmd_install(platform, runtime, project_dir):
     if not skills:
         print(f"Ошибка: навыки не найдены в {src_dir}", file=sys.stderr)
         return 1
+
+    # Плагин хуков ставится по --hooks, но уже стоящий переживает переустановку без флага
+    hooks_were_installed = plugin_is_installed(read_manifest(target_dir))
+    with_hooks = with_hooks or (hooks_were_installed
+                                and os.path.isdir(opencode_plugin_dir(project_dir)))
 
     if not prepare_target(target_dir, target_prefix, skills):
         return 1
@@ -610,9 +686,27 @@ def cmd_install(platform, runtime, project_dir):
         print(f"  [OK] {skill_name}")
         installed += 1
 
-    write_manifest(target_dir, platform, runtime, 'copy', skills)
+    hooks_installed = False
+    if with_hooks:
+        hooks_installed = install_opencode_plugin(
+            project_dir, warn_foreign=not hooks_were_installed)
+        if not hooks_installed:
+            outcome = ('стоящий плагин не обновлён' if hooks_were_installed
+                       else 'плагин не установлен')
+            print(f"Предупреждение: не найдены исходники плагина хуков "
+                  f"({OPENCODE_PLUGIN_SOURCE.replace(os.sep, '/')}) — {outcome}.",
+                  file=sys.stderr)
+
+    # Стоящий плагин остаётся в манифесте, пока его каталог на месте, — иначе --undo его не найдёт
+    hooks_tracked = hooks_installed or (hooks_were_installed
+                                        and os.path.isdir(opencode_plugin_dir(project_dir)))
+    write_manifest(target_dir, platform, runtime, 'copy', skills,
+                   {'hooks': True} if hooks_tracked else None)
 
     print(f"\nГотово! {installed} навыков установлено в {target_prefix}/")
+    if hooks_installed:
+        print(f"Плагин хуков — в {OPENCODE_PLUGIN_PREFIX}/ "
+              f"(защита объектов «на замке» и подсказки навыков)")
 
     print_runtime_messages(all_info, all_warnings)
     print_gitignore_recommendations(project_dir)
@@ -679,6 +773,11 @@ def cmd_undo(platform, project_dir):
 
     if is_source_target(target_dir):
         return 1
+    # Плагин хуков — только записанный в манифест;
+    # чужие плагины в .opencode/plugins не трогаем
+    if plugin_is_installed(read_manifest(target_dir)) \
+            and remove_opencode_plugin(project_dir):
+        print(f"Плагин хуков удалён из {OPENCODE_PLUGIN_PREFIX}/")
     src_dir = source_skills_dir()
     removed = remove_owned(
         target_dir, owned_names(target_dir, source_skill_names()))
@@ -958,8 +1057,16 @@ def main():
     parser.add_argument('--link', action='store_true',
                         help='[экспериментально] создать ссылки (junction/symlink) '
                              'вместо копирования (только для claude-code)')
+    parser.add_argument('--hooks', action='store_true',
+                        help='[opencode] дополнительно установить плагин хуков '
+                             '(защита объектов на поддержке + подсказки навыков)')
 
     args = parser.parse_args()
+
+    # --hooks: часть установки opencode, с прочими режимами не совместим
+    if args.hooks and (args.platform != 'opencode' or args.undo or args.link):
+        parser.error("--hooks указывается вместе с установкой opencode: "
+                     "switch.py opencode --project-dir <проект> --hooks")
 
     # --link: create junctions/symlinks
     if args.link:
@@ -999,7 +1106,8 @@ def main():
                     "для claude-code без --project-dir укажите "
                     "--runtime python или --runtime powershell")
         runtime = args.runtime or 'powershell'
-        return cmd_install(args.platform, runtime, args.project_dir)
+        return cmd_install(args.platform, runtime, args.project_dir,
+                           with_hooks=args.hooks)
 
     # No args at all — shouldn't reach here due to len(sys.argv)==1 check
     return interactive_mode()
